@@ -527,6 +527,38 @@ class CheckHighHammingWeight(base_check.RSAKeyCheck):
     return any_weak
 
 
+class CheckLSBHammingWeight(base_check.RSAKeyCheck):
+  """Checks for keys whose prime factors have low/high Hamming weight LSBs."""
+
+  def __init__(self):
+    super().__init__(paranoid_pb2.SeverityType.SEVERITY_CRITICAL)
+
+  def Check(self, artifacts: list[paranoid_pb2.RSAKey]) -> bool:
+    any_weak = False
+    for key in artifacts:
+      test_result = self._CreateTestResult()
+      n = gmpy.mpz(util.Bytes2Int(key.rsa_info.n))
+      weak, factors = rsa_util.CheckLSBHammingWeight(n)
+      if weak:
+        if factors:
+          logging.warning(
+              "Key factored! Factors: %s\n%s", factors, key.rsa_info
+          )
+          util.AttachFactors(key.test_info, consts.INFO_NAME_N_FACTORS, factors)
+        else:
+          logging.warning(
+              "Key may have primes with biased LSB Hamming weight:\n%s",
+              key.rsa_info,
+          )
+          # Keys where suspicious LSB Hamming weight bias is detected without a
+          # full factorization are marked with SEVERITY_UNKNOWN.
+          test_result.severity = paranoid_pb2.SeverityType.SEVERITY_UNKNOWN
+        any_weak = True
+        test_result.result = True
+      util.SetTestResult(key.test_info, test_result)
+    return any_weak
+
+
 class CheckUnseededRand(base_check.RSAKeyCheck):
   """Checks if the RSA keys were generated with unseeded PRNGs."""
 

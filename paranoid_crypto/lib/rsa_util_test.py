@@ -187,6 +187,102 @@ class RsaUtilTest(absltest.TestCase):
         rsa_util.CheckHighHammingWeight(p_rand * q_rand), (False, [])
     )
 
+  def testCheckLSBHammingWeight(self):
+    # Tiny and even inputs should return (False, []) cleanly.
+    for small_n in (0, 1, 2, 3, 4, 6):
+      self.assertEqual(rsa_util.CheckLSBHammingWeight(small_n), (False, []))
+
+    # Direct tiny and Mersenne-square factorizations.
+    self.assertEqual(rsa_util.CheckLSBHammingWeight(15), (True, [3, 5]))
+    self.assertEqual(
+        rsa_util.CheckLSBHammingWeight(127 * 127), (True, [127, 127])
+    )
+
+    rng = random.Random(54321)
+
+    def make_prime(
+        msb_mode: str,
+        msb_bits: int,
+        msb_w: int,
+        lsb_mode: str,
+        lsb_bits: int,
+        lsb_w: int,
+        k: int = 512,
+    ) -> int:
+      mid_bits = k - msb_bits - lsb_bits
+      while True:
+        if msb_bits == 0:
+          top = (3 << (mid_bits - 2)) | rng.getrandbits(mid_bits - 2)
+          cand = top << lsb_bits
+        else:
+          if msb_mode == 'low':
+            msb = 1 << (msb_bits - 1)
+            for pos in rng.sample(range(0, msb_bits - 1), msb_w - 1):
+              msb |= 1 << pos
+          else:
+            msb = (1 << msb_bits) - 1
+            for pos in rng.sample(range(0, msb_bits - 2), msb_w):
+              msb &= ~(1 << pos)
+          mid = rng.getrandbits(mid_bits) if mid_bits > 0 else 0
+          cand = (msb << (mid_bits + lsb_bits)) | (mid << lsb_bits)
+        if lsb_bits > 0:
+          if lsb_mode == 'low':
+            lsb = 1
+            for pos in rng.sample(range(1, lsb_bits), lsb_w - 1):
+              lsb |= 1 << pos
+          else:
+            lsb = (1 << lsb_bits) - 1
+            for pos in rng.sample(range(1, lsb_bits), lsb_w):
+              lsb &= ~(1 << pos)
+          cand |= lsb
+        else:
+          cand |= 1
+        if gmpy.is_prime(cand):
+          return int(cand)
+
+    # 1. LSB-only low-HW + univariate Coppersmith (2048-bit modulus).
+    p_ll = make_prime('low', 0, 0, 'low', 640, 18, k=1024)
+    q_ll = make_prime('low', 0, 0, 'low', 640, 18, k=1024)
+    weak, factors = rsa_util.CheckLSBHammingWeight(p_ll * q_ll)
+    self.assertTrue(weak)
+    self.assertCountEqual(factors, [p_ll, q_ll])
+
+    # 2. LSB-only high-HW + univariate Coppersmith (2048-bit modulus).
+    p_lh = make_prime('low', 0, 0, 'high', 640, 18, k=1024)
+    q_lh = make_prime('low', 0, 0, 'high', 640, 18, k=1024)
+    weak, factors = rsa_util.CheckLSBHammingWeight(p_lh * q_lh)
+    self.assertTrue(weak)
+    self.assertCountEqual(factors, [p_lh, q_lh])
+
+    # 3. Same-polarity (high-MSB + high-LSB) + Coppersmith on middle bits.
+    p_hh = make_prime('high', 320, 14, 'high', 320, 14, k=1024)
+    q_hh = make_prime('high', 320, 14, 'high', 320, 14, k=1024)
+    weak, factors = rsa_util.CheckLSBHammingWeight(p_hh * q_hh)
+    self.assertTrue(weak)
+    self.assertCountEqual(factors, [p_hh, q_hh])
+
+    # 4. Mixed-polarity (high-MSB + low-LSB) + Coppersmith on middle bits.
+    p_mx = make_prime('high', 320, 14, 'low', 320, 14, k=1024)
+    q_mx = make_prime('high', 320, 14, 'low', 320, 14, k=1024)
+    weak, factors = rsa_util.CheckLSBHammingWeight(p_mx * q_mx)
+    self.assertTrue(weak)
+    self.assertCountEqual(factors, [p_mx, q_mx])
+
+    # 5. Suspicious partial LSB bias that is too short to factor -> (True, []).
+    p_part = make_prime('low', 0, 0, 'low', 256, 10, k=1024)
+    q_part = make_prime('low', 0, 0, 'low', 256, 10, k=1024)
+    self.assertEqual(
+        rsa_util.CheckLSBHammingWeight(p_part * q_part, maxsteps=50_000),
+        (True, []),
+    )
+
+    # 6. Normal random 2048-bit modulus should not be flagged.
+    p_rand = int(gmpy.next_prime(rng.getrandbits(1024) | (3 << 1022)))
+    q_rand = int(gmpy.next_prime(rng.getrandbits(1024) | (3 << 1022)))
+    self.assertEqual(
+        rsa_util.CheckLSBHammingWeight(p_rand * q_rand), (False, [])
+    )
+
 
 if __name__ == '__main__':
   absltest.main()

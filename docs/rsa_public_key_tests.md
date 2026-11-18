@@ -254,15 +254,17 @@ combined Hamming weight $\text{hw}$ are prioritized by the heuristic
 
 $$h(p_0, q_0) = \text{bit_length}(n - p_0 q_0 2^{2b}) + 5 \cdot \text{hw}.$$
 
-For random RSA keys, the minimum heuristic value never drops below
-$\text{bit_length}(n)$, allowing the search to terminate after `cutoff = 2500`
-steps. If a promising branch is found, the search continues up to
-`maxsteps = 10^6` steps:
+For random RSA keys, the C++ Dial search terminates after `cutoff = 25000` steps
+(~0.3 ms/key) unless the heuristic drops sufficiently below
+$\text{bit_length}(n)$. If a promising branch is found, the check continues up
+to `maxsteps = 5 \cdot 10^6` steps, runs a secondary $W = 4.5$ booster pass on
+suspicious keys to track densities near the Shannon limit, and applies
+`small_roots.univariate_modp` whenever more than ~52% of the MSBs are recovered:
 
-*   If the exact factors $p$ and $q$ are found, the key is flagged with
-    `SEVERITY_CRITICAL`.
-*   If the search reaches `maxsteps` without factoring $n$ but discovers a
-    partial factorization with heuristic value
+*   If the exact factors $p$ and $q$ are found (either directly or via
+    univariate Coppersmith), the key is flagged with `SEVERITY_CRITICAL`.
+*   If the search finishes without factoring $n$ but discovers a partial
+    factorization with $W = 5$ heuristic value
     $\le \text{bit_length}(n) - 12$, the key is flagged as potentially weak
     with `SEVERITY_UNKNOWN`.
 
@@ -285,20 +287,74 @@ combined zero-bit weight $\text{zw}$, prioritized by the deficit heuristic
 
 $$
 h(p_0, q_0) = \text{bit_length}(\lfloor (p_0 q_0 2^{2b} - n) / 2^{2b} \rfloor)
+
 + 2b + 5 \cdot \text{zw}.
 $$
 
 Because standard RSA generators set the two most significant bits of $p$ and
 $q$ to `0b11`, random keys concentrate $16\times$ (4 bits) closer to
-$2^{2k}$ than to $2^{2k - 2}$. Accordingly, the search terminates after
-`cutoff = 2500` steps unless the minimum heuristic value drops below
-$2k - 4$, and otherwise continues up to `maxsteps = 10^6` steps:
+$2^{2k}$ than to $2^{2k - 2}$. Accordingly, the C++ search terminates after
+`cutoff = 25000` steps (~0.3 ms/key) unless the heuristic drops sufficiently
+below $2k - 4$, and otherwise continues up to `maxsteps = 5 \cdot 10^6` steps
+with a secondary $W = 4.5$ booster pass and univariate Coppersmith when more
+than ~52% of the MSBs are recovered:
 
-*   If the exact factors $p$ and $q$ are found, the key is flagged with
-    `SEVERITY_CRITICAL`.
-*   If the search reaches `maxsteps` without factoring $n$ but discovers a
-    partial prefix with heuristic value $\le 2k - 16$, the key is flagged as
+*   If the exact factors $p$ and $q$ are found (either directly or via
+    univariate Coppersmith), the key is flagged with `SEVERITY_CRITICAL`.
+*   If the search finishes without factoring $n$ but discovers a partial
+    prefix with $W = 5$ heuristic value $\le 2k - 16$, the key is flagged as
     potentially weak with `SEVERITY_UNKNOWN`.
+
+### CheckLSBHammingWeight
+
+Detects and factors RSA keys whose prime factors $p$ and $q$ have low or
+high Hamming weight in their least significant bits (LSBs), either across the
+entire prime, in a large LSB suffix alone, or in combination with low- or
+high-Hamming-weight most significant bits (MSBs) surrounding an unbiased middle
+chunk.
+
+For odd $k$-bit primes $p$ and $q$, $u = (-p) \bmod 2^b$ and
+$v = (-q) \bmod 2^b$ map interior `0`-bits of $p$ and $q$ one-to-one to
+interior `1`-bits of $u$ and $v$ while preserving
+$u \cdot v \equiv (-p)(-q) \equiv n \pmod{2^b}$. Thus, a single 2-adic
+best-first Dial search from bit $0$ upward simultaneously covers both
+low-Hamming-weight LSBs $(x, y)$ and high-Hamming-weight LSBs
+$(2^b - x, 2^b - y)$, prioritized by the dual deficit heuristic
+
+$$
+h_{\text{LSB}}(x, y) = 2k - \nu_2(n - x y) + 5 \cdot \text{hw},
+$$
+
+where $k = \lfloor (\text{bits} + 1) / 2 \rfloor$ and $\text{hw}$ is the
+combined weight of $x$ and $y$.
+
+To keep normal-key latency low (~0.35 ms/key), an initial C++ 256-bit masked
+filter terminates after `cutoff = 25000` steps unless promising LSB weight
+deficit is found. On suspicious keys, the C++ 2-adic search (with a 16-bit dense
+carry lookback window and a secondary $W = 4.5$ booster pass) runs up to
+`maxsteps = 5 \cdot 10^6` steps through three stages:
+
+1.  **Direct 2-adic completion:** If the 2-adic search reaches the full prime
+    length, $p$ and $q$ (under either low-HW or high-HW polarity) are tested
+    directly against $n$.
+2.  **LSB-only univariate Coppersmith:** If the extracted LSB suffixes cover
+    enough of $p$ that the remaining upper bits fit within Howgrave-Graham's
+    bound, `small_roots.univariate_modp` solves for the unknown upper bits under
+    both LSB polarities.
+3.  **Calibrated MSB + LSB univariate Coppersmith:** Otherwise, calibrated
+    low-HW and high-HW MSB searches extract the missing upper bits needed for
+    the unknown middle chunk to fit Howgrave-Graham's bound, pairing candidate
+    MSB prefixes with both low-HW and high-HW LSB suffixes (covering both
+    same-polarity and mixed-polarity biases).
+
+Outcomes are reported as follows:
+
+*   If $n$ is factored at any stage, the factors are attached and the key is
+    flagged with `SEVERITY_CRITICAL`.
+*   If $n$ is not factored, but the 2-adic LSB search reaches heuristic value
+    $\le 2k - 36$ across at least
+    $\min(96, \max(16, \lfloor k / 2 \rfloor))$ matched LSB bits, the key is
+    flagged as potentially weak with `SEVERITY_UNKNOWN`.
 
 ### CheckUnseededRand
 

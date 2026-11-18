@@ -199,6 +199,17 @@ bad_rsa_low_hamming_weight_upper.rsa_info.n = util.Hex2Bytes(
 )
 bad_rsa_keys_low_hamming_weight_upper = [bad_rsa_low_hamming_weight_upper]
 
+# Has a key where only the upper 256 bits of p and q have low Hamming weight
+# (12 one bits) and the lower 768 bits are unbiased (suspected, not factored).
+bad_rsa_low_hamming_weight_upper_short = paranoid_pb2.RSAKey()
+bad_rsa_low_hamming_weight_upper_short.rsa_info.e = util.Hex2Bytes('010001')
+bad_rsa_low_hamming_weight_upper_short.rsa_info.n = util.Hex2Bytes(
+    '40014001000d00000020200001088014841004aa17090a2786a0f268a622094e08c96cb6a4dbaefbb9b0a41749d6551da0419c205200abce4b98264173c34089754ca6a584049ef50c8dc78c86942f8b274cfed78ad38699cf823ed5c3a74c14a15c63d53aa416c4c7d088f66d643d5e43b820789a61b79a118c4a77b105871177f41b317abd09f44cbeab4f0c232387609f05c7b633637665a134f59aba2cf4d98709880cd3872893240f793a470c69c016d29d97d31837b7cec9bc45359269a90284268e5ed70851839bfbc110152ce073bbc8c67aa1acdbf367270e870371118ce754dbf3e6a82cb72ac07b22c6d794e16fd9adf2de4fe0e6f47700dbeb81'
+)
+bad_rsa_keys_low_hamming_weight_upper_short = [
+    bad_rsa_low_hamming_weight_upper_short
+]
+
 # Has a key where p and q are 1024-bit primes with a Hamming weight of 960
 # (64 zero bits).
 bad_rsa_high_hamming_weight = paranoid_pb2.RSAKey()
@@ -216,6 +227,48 @@ bad_rsa_high_hamming_weight_upper.rsa_info.n = util.Hex2Bytes(
     'feff7fff5feb907a9a87ff2418a451fffd94aaf060835924693514933f12239252998bcb9723cf1c33f4f04a5da2a21a98ba878f4ce1927ea4dd41522a50bc841f144f8dad320369fd152e6994a60ed7fa98214b4b71f613513fa21522b45e4d82982befe0aa54f1434f6c37ab93e785adeb6da81acbaac249ad237da4400e806bf9d510b38d4d5e29e223e926e5c5f7fd76f718446e72e3d797a3be0bc29a9e12599ca5d64c645c13978f675494fba9d7db835ed3327519ca983e4595493133cb811bff3ba247136bcf0947437e38ef05f4ba5d1ba920575c53fdefab6e58cca3f8126d53b3c725fd2f95d36763da8dee0d20a1183939c2b65f7ac1271fc463'
 )
 bad_rsa_keys_high_hamming_weight_upper = [bad_rsa_high_hamming_weight_upper]
+
+# Has a key where only the upper 256 bits of p and q have high Hamming weight
+# (12 zero bits) and the lower 768 bits are unbiased (suspected, not factored).
+bad_rsa_high_hamming_weight_upper_short = paranoid_pb2.RSAKey()
+bad_rsa_high_hamming_weight_upper_short.rsa_info.e = util.Hex2Bytes('010001')
+bad_rsa_high_hamming_weight_upper_short.rsa_info.n = util.Hex2Bytes(
+    'dfff1f5b90a3e0521ff90fc644702a893227f0101051faf06085c97efc220270cbab2cbdc6e6917116d7073909472aa12294c57e96c8009a5b8dfee8abcaac9845e298390b627d3a78f69911731133eebc5c8f5573ceee2cb8c083e0af8cf648c5493f8e4b207d3dae2fb58eb4513faeb71133645f4cb11d9e8d6593e067bdcb9cd8724eba7238a02f3f458580a382b4c707a250b512bfa8f51e127189e2c82ccf295ec734fba9a73bf41767b8dd7bc9e38922d12e21f0477b8d031fad630121bbb8fe871380b76b9cb016f2551f1775bf0ee8dd625fe0a55398dbb3d2ce4f1f654c6a2962794c67d69b4e9100c05df3ba348762f60f1acdf85293152d1a3673'
+)
+bad_rsa_keys_high_hamming_weight_upper_short = [
+    bad_rsa_high_hamming_weight_upper_short
+]
+
+# Keys factored by CheckLSBHammingWeight:
+# 1) Lower 620 bits of p and q have high Hamming weight (18 zero bits), upper
+#    404 bits are unbiased (factored via LSB-only univariate Coppersmith).
+# 2) Mixed-polarity bias: upper 310 bits have low Hamming weight (14 one bits),
+#    lower 310 bits have high Hamming weight (14 zero bits), and middle 404 bits
+#    are unbiased (factored via calibrated MSB + LSB univariate Coppersmith).
+bad_rsa_lsb_hamming_weight1 = paranoid_pb2.RSAKey()
+bad_rsa_lsb_hamming_weight1.rsa_info.e = util.Hex2Bytes('010001')
+bad_rsa_lsb_hamming_weight1.rsa_info.n = util.Hex2Bytes(
+    'c7c3954c11c75b8d9cc6d78bb3446cae926be346776871b66d39c54ba9d3fedf94216729068101b4657fa92bcf7128af7ec133c48098c3a5849f7f19d2237605363fa1076ee9a8648d81d0c1babb03d1001cf55e536bc247f7091d6beb18a946915ed8352cb948c8a1a44626cfb90317a95fc1ae7473ac6221bfd5128fc0d56358ba84f0fd89e7b5e8de15ece3a3a9942f5b7b00da87e7621a3567342c51cc61fcb2bf0f7bfe1c75dd69125da3e242f78b2eb78e061060a3b976828224aa18b025002c2582a94e90528d410c1028406c80a1e0c20000c10c571630488800008a510b98820400a0061082841702181004005054a322840a042115102040442081'
+)
+bad_rsa_lsb_hamming_weight2 = paranoid_pb2.RSAKey()
+bad_rsa_lsb_hamming_weight2.rsa_info.e = util.Hex2Bytes('010001')
+bad_rsa_lsb_hamming_weight2.rsa_info.n = util.Hex2Bytes(
+    '41100810504404045020421238286080020440a0438cc060c3a2243b457b281d3924654a3bdd742b3fc9589ec5d702020eec21ee61022b63dfd3aa7858e797b09666b3a09f58f318c00659e97b1430521e21f4fb3f8fe3164f13f1367306606f015af994e6a5b004c1eb69a61fa34236ed19dbab341a8cfd5a751ed168382cede5f88081c406b8171cefbf4997e455887bd6abe11fcc237150da57aef5df9766343c72ce0dc6c390085c4cf8898cc766743c176f071ef8f86c087d7a302f9e802ef0036e278c15de1e08d04c4a2710aad233d36579876bfe680e0ce152b3a82e62689cc18ba861784ac2512e13111048201102409a8681ac45e2709100820001'
+)
+bad_rsa_keys_lsb_hamming_weight = [
+    bad_rsa_lsb_hamming_weight1,
+    bad_rsa_lsb_hamming_weight2,
+]
+
+# Has a key where only the lower 256 bits of p and q have low Hamming weight
+# (10 one bits) and the upper 768 bits are unbiased (flagged with
+# SEVERITY_UNKNOWN).
+bad_rsa_lsb_hamming_weight_lower = paranoid_pb2.RSAKey()
+bad_rsa_lsb_hamming_weight_lower.rsa_info.e = util.Hex2Bytes('010001')
+bad_rsa_lsb_hamming_weight_lower.rsa_info.n = util.Hex2Bytes(
+    'db5700562a66a4e9447eb7317fa1f74f8790fdd76f441f77f66ae5916620bf2761dd18af3fedb593376020b12796ae06adccdde863b44d036038f2f14572b85760627fe697c6a321071f4a357cf28630e1371fcd4d8c28386ec40ba5797aec22308577734c7e2e818890a5076d8343acbb403a679a5f0b3a8e28d5a09023598af21aea79c1880a01c1d1ad13c73657bf06dbe1cc2bd7d316d82b2c95e570e6692299e3b7e50b415c9e5a7f7fffa354b2084057c56bf810e6691172f351fc2d1a0e7c3976fa3dc96cce614f990c0af527a7211b6ff1be394caca022a12db87fb122c6a245006198028000040040000000004020030280204c8243000800408001'
+)
+bad_rsa_keys_lsb_hamming_weight_lower = [bad_rsa_lsb_hamming_weight_lower]
 
 # Has keys of sizes 2048, 3072 and 4096, vulnerable to CVE-2021-41117
 bad_rsa_keypair1 = paranoid_pb2.RSAKey()
@@ -416,20 +469,28 @@ class ParanoidRSATest(paranoid_base_test.ParanoidBaseTest):
     self.assertFactors(bad_rsa_keys_low_hamming_weight)
 
   def testCheckLowHammingWeightUpper(self):
-    """Tests keys where the most significant bits have a low Hamming weight.
-
-    CheckLowHammingWeight can detect such keys but cannot factor them.
-    Such keys could nonetheless be weak. Such keys could be breakable, e.g.,
-    by extending the current search method with Coppersmith in order to find
-    the least significant bits.
-    """
+    """Tests keys where the most significant bits have a low Hamming weight."""
     check = rsa_single_checks.CheckLowHammingWeight()
     self.assertTrue(check.Check(bad_rsa_keys_low_hamming_weight_upper))
-    self.assertResults(bad_rsa_keys_low_hamming_weight_upper, check.check_name,
-                       True)
-    self.assertSeverities(bad_rsa_keys_low_hamming_weight_upper,
-                          check.check_name,
-                          paranoid_pb2.SeverityType.SEVERITY_UNKNOWN)
+    self.assertResults(
+        bad_rsa_keys_low_hamming_weight_upper, check.check_name, True
+    )
+    self.assertSeverities(
+        bad_rsa_keys_low_hamming_weight_upper,
+        check.check_name,
+        paranoid_pb2.SeverityType.SEVERITY_CRITICAL,
+    )
+    self.assertFactors(bad_rsa_keys_low_hamming_weight_upper)
+
+    self.assertTrue(check.Check(bad_rsa_keys_low_hamming_weight_upper_short))
+    self.assertResults(
+        bad_rsa_keys_low_hamming_weight_upper_short, check.check_name, True
+    )
+    self.assertSeverities(
+        bad_rsa_keys_low_hamming_weight_upper_short,
+        check.check_name,
+        paranoid_pb2.SeverityType.SEVERITY_UNKNOWN,
+    )
 
   def testCheckHighHammingWeight(self):
     check = rsa_single_checks.CheckHighHammingWeight()
@@ -445,6 +506,40 @@ class ParanoidRSATest(paranoid_base_test.ParanoidBaseTest):
     )
     self.assertSeverities(
         bad_rsa_keys_high_hamming_weight_upper,
+        check.check_name,
+        paranoid_pb2.SeverityType.SEVERITY_CRITICAL,
+    )
+    self.assertFactors(bad_rsa_keys_high_hamming_weight_upper)
+
+    self.assertTrue(check.Check(bad_rsa_keys_high_hamming_weight_upper_short))
+    self.assertResults(
+        bad_rsa_keys_high_hamming_weight_upper_short, check.check_name, True
+    )
+    self.assertSeverities(
+        bad_rsa_keys_high_hamming_weight_upper_short,
+        check.check_name,
+        paranoid_pb2.SeverityType.SEVERITY_UNKNOWN,
+    )
+
+  def testCheckLSBHammingWeight(self):
+    check = rsa_single_checks.CheckLSBHammingWeight()
+    self.assertTrue(check.Check(bad_rsa_keys_lsb_hamming_weight))
+    self.assertResults(bad_rsa_keys_lsb_hamming_weight, check.check_name, True)
+    self.assertSeverities(
+        bad_rsa_keys_lsb_hamming_weight,
+        check.check_name,
+        paranoid_pb2.SeverityType.SEVERITY_CRITICAL,
+    )
+    self.assertFactors(bad_rsa_keys_lsb_hamming_weight)
+
+  def testCheckLSBHammingWeightLower(self):
+    check = rsa_single_checks.CheckLSBHammingWeight()
+    self.assertTrue(check.Check(bad_rsa_keys_lsb_hamming_weight_lower))
+    self.assertResults(
+        bad_rsa_keys_lsb_hamming_weight_lower, check.check_name, True
+    )
+    self.assertSeverities(
+        bad_rsa_keys_lsb_hamming_weight_lower,
         check.check_name,
         paranoid_pb2.SeverityType.SEVERITY_UNKNOWN,
     )

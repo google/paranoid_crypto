@@ -17,17 +17,14 @@ from typing import Optional
 import gmpy2 as gmpy
 from paranoid_crypto.lib import lll
 from paranoid_crypto.lib import ntheory_util
+from paranoid_crypto.lib import small_roots
 from paranoid_crypto.lib import special_case_factoring
+from paranoid_crypto.lib import util
 from paranoid_crypto.lib.cc_util.pybind import rsa_batch
+from paranoid_crypto.lib.cc_util.pybind import rsa_hw
+import sympy
 
 _BATCH_GCD_INGEST_CHUNK = 65536
-
-
-def _IntToMagBytes(val: int) -> bytes:
-  iv = abs(int(val))
-  if iv == 0:
-    return b""
-  return iv.to_bytes((iv.bit_length() + 7) >> 3, "big")
 
 
 def BatchGCD(
@@ -55,15 +52,15 @@ def BatchGCD(
   acc.Reserve(len(values), expected_limb_bytes)
   for start in range(0, len(values), _BATCH_GCD_INGEST_CHUNK):
     chunk = values[start : start + _BATCH_GCD_INGEST_CHUNK]
-    acc.AddSignedBatch([(v < 0, _IntToMagBytes(v)) for v in chunk])
+    acc.AddSignedBatch([(v < 0, util.Int2Bytes(abs(int(v)))) for v in chunk])
 
   other_be = (
-      _IntToMagBytes(other_values_prod)
+      util.Int2Bytes(abs(int(other_values_prod)))
       if other_values_prod is not None
       else None
   )
   raw_gcds = acc.ComputeAllGcds(other_be)
-  return [gmpy.mpz(int.from_bytes(b, "big")) for b in raw_gcds]
+  return [gmpy.mpz(util.Bytes2Int(b)) for b in raw_gcds]
 
 
 def FermatFactor(n: int, max_steps: int) -> Optional[tuple[int, int]]:
@@ -599,325 +596,357 @@ def Pollardpm1(
   return False, []
 
 
+_X_SYM = sympy.Symbol("x")
+
+
+def _SelectLatticeK(bound_bits: int, psize: int) -> Optional[int]:
+  if bound_bits <= int(0.428 * psize):
+    return 5
+  if bound_bits <= int(0.450 * psize):
+    return 7
+  if bound_bits <= int(0.466 * psize):
+    return 9
+  if bound_bits <= int(0.475 * psize):
+    return 11
+  if bound_bits <= int(0.480 * psize):
+    return 13
+  return None
+
+
+def _SolveLinearCoppersmithModP(
+    n: int, p_const: int, m_lsb: int, bound: int, k_lat: int
+) -> Optional[list[int]]:
+  """Solves (2^m_lsb * x + p_const) == 0 (mod p) for |x| <= bound."""
+  poly = sympy.Poly((1 << m_lsb) * _X_SYM + p_const, _X_SYM, modulus=n)
+  rx = small_roots.univariate_modp(poly, bound, k=k_lat)
+  if rx is None:
+    return None
+  g = int(gmpy.gcd(p_const + (int(rx) << m_lsb), n))
+  if 1 < g < n:
+    return sorted([g, n // g])
+  return None
+
+
+def _TryMSBOnlyCoppersmith(
+    n: int,
+    psize: int,
+    high_hw: bool,
+    msb_cands: list[tuple[int, int, bytes, bytes]],
+) -> Optional[list[int]]:
+  """Attempts univariate Coppersmith using extracted MSB prefixes alone."""
+  trim = max(16, psize // 32)
+  cap_k9 = int(0.466 * psize)
+  seen: set[tuple[int, int]] = set()
+  for bit_rem, _, p0_be, _ in msb_cands:
+    p0_full = util.Bytes2Int(p0_be)
+    for extra_trim in (0, trim):
+      raw_bit = bit_rem + extra_trim
+      if raw_bit <= 0 or psize - raw_bit < 24:
+        continue
+      p0_val = p0_full >> extra_trim
+      p_floor = (p0_val - 1) if high_hw else p0_val
+      if p_floor <= 0 or (raw_bit, p_floor) in seen:
+        continue
+      seen.add((raw_bit, p_floor))
+
+      bound_bits = max(1, raw_bit - 1)
+      if raw_bit + 8 <= cap_k9:
+        eff_bits = min(cap_k9, raw_bit + 8)
+        k_lat = _SelectLatticeK(eff_bits, psize)
+        bound = 1 << eff_bits
+      else:
+        k_lat = _SelectLatticeK(bound_bits, psize)
+        bound = (1 << bound_bits) + (1 << max(0, bound_bits - 3)) + 4
+      if k_lat is None:
+        continue
+
+      p_const = (p_floor << raw_bit) + (1 << max(0, raw_bit - 1))
+      facs = _SolveLinearCoppersmithModP(n, p_const, 0, bound, k_lat)
+      if facs:
+        return facs
+  return None
+
+
+def _TryLSBOnlyCoppersmith(
+    n: int, psize: int, lsb_cands: list[tuple[int, int, int]]
+) -> Optional[list[int]]:
+  """Attempts univariate Coppersmith using extracted LSB suffixes alone."""
+  for m_lsb, xm, ym in lsb_cands:
+    rem_bits = max(1, psize - m_lsb)
+    bound_bits = max(1, rem_bits - 1)
+    k_lat = _SelectLatticeK(bound_bits, psize)
+    if k_lat is None:
+      continue
+    center_high = 1 << max(0, rem_bits - 1)
+    bound = (1 << bound_bits) + 4
+    shift = 1 << m_lsb
+    for is_high in (False, True):
+      l1 = (shift - xm) if is_high else xm
+      l2 = (shift - ym) if is_high else ym
+      cands_p = (l1,) if l1 == l2 else (l1, l2)
+      for p_lsb in cands_p:
+        p_const = (center_high << m_lsb) + p_lsb
+        facs = _SolveLinearCoppersmithModP(n, p_const, m_lsb, bound, k_lat)
+        if facs:
+          return facs
+  return None
+
+
+def _TryPairMSBLSBCoppersmith(
+    n: int,
+    psize: int,
+    bit_msb: int,
+    p0_msb: int,
+    high_msb: bool,
+    lsb_cands: list[tuple[int, int, int]],
+) -> Optional[list[int]]:
+  """Pairs an MSB prefix with LSB candidates and solves for middle bits."""
+  known_msb = psize - bit_msb
+  if known_msb < 24:
+    return None
+  p_floor = (p0_msb - 1) if high_msb else p0_msb
+  if p_floor <= 0:
+    return None
+  polarities = (True, False) if high_msb else (False, True)
+  cap_k7 = int(0.448 * psize)
+  cap_k9 = int(0.464 * psize)
+  cap_k11 = int(0.474 * psize)
+  cap_k13 = int(0.479 * psize)
+
+  for m_lsb, xm, ym in lsb_cands:
+    if bit_msb <= m_lsb:
+      p_base = ((p_floor << bit_msb) >> m_lsb) << m_lsb
+      center_mid = 0
+      mid_bits = 16
+    else:
+      p_base = p_floor << bit_msb
+      mid_bits = bit_msb - m_lsb
+      center_mid = 1 << (mid_bits - 1)
+
+    if mid_bits + 16 <= cap_k7:
+      bound_bits, k_lat = cap_k7, 7
+      bound = 1 << bound_bits
+    elif mid_bits + 4 <= cap_k9:
+      bound_bits, k_lat = cap_k9, 9
+      bound = 1 << bound_bits
+    elif mid_bits + 2 <= cap_k11:
+      bound_bits, k_lat = cap_k11, 11
+      bound = 1 << bound_bits
+    elif max(1, mid_bits - 1) <= cap_k13:
+      bound_bits = max(1, mid_bits - 1)
+      k_lat = 11 if bound_bits <= cap_k11 else 13
+      bound = (1 << bound_bits) + (1 << max(0, mid_bits - 3))
+    else:
+      continue
+
+    shift = 1 << m_lsb
+    p_centered = p_base + (center_mid << m_lsb)
+    for is_high_lsb in polarities:
+      l1 = (shift - xm) if is_high_lsb else xm
+      l2 = (shift - ym) if is_high_lsb else ym
+      lsb_guesses = (l1,) if l1 == l2 else (l1, l2)
+      for pl in lsb_guesses:
+        facs = _SolveLinearCoppersmithModP(
+            n, p_centered + pl, m_lsb, bound, k_lat
+        )
+        if facs:
+          return facs
+  return None
+
+
+def _RunMSBCheck(
+    n: int, high_hw: bool, cutoff: int, maxsteps: int
+) -> tuple[bool, list[int]]:
+  """Runs C++ MSB Dial search, MSB-only Coppersmith, and W=4.5 booster pass."""
+  n = int(n)
+  if n < 4:
+    return False, []
+  psize = (n.bit_length() + 1) // 2
+  n_be = util.Int2Bytes(n)
+
+  weak = False
+  for cut, steps, r_scale, w_scale in (
+      (cutoff, maxsteps, 1, 5),
+      (0, min(maxsteps, 2_000_000), 2, 9),
+  ):
+    if r_scale == 2 and not (weak and maxsteps >= 100_000):
+      break
+    p_weak, facs_be, _, msb_cands = rsa_hw.SearchMsbHammingWeight(
+        n_be,
+        high_hamming_weight=high_hw,
+        cutoff_steps=cut,
+        max_steps=steps,
+        rem_scale=r_scale,
+        weight_scale=w_scale,
+    )
+    if r_scale == 1:
+      weak = p_weak
+    if facs_be:
+      return True, sorted(util.Bytes2Int(b) for b in facs_be)
+    cop_facs = _TryMSBOnlyCoppersmith(n, psize, high_hw, msb_cands)
+    if cop_facs:
+      return True, cop_facs
+
+  return weak, []
+
+
 def CheckLowHammingWeight(
-    n: int, cutoff: int = 2500, maxsteps: int = 10**6
+    n: int, cutoff: int = 25000, maxsteps: int = 5 * 10**6
 ) -> tuple[bool, list[int]]:
   """Tries to factor n assuming that the factors have a low Hamming weight.
 
-  This algorithm is loosly based on crackpot claims that the bit
-  patterns for the prime factors can be derived from the bit pattern
-  of the product. This doesn't work for general integers, but may
-  work if n is the product of two factors with a small Hamming weight.
-
-  Args:
-      n: the modulus to test
-      cutoff: the number or steps after which the search is abandoned if no
-        promissing branch has been found. The default of 2500 means that the
-        function takes about 100 ms when n is not a product of factors with a
-        low Hamming weight.
-      maxsteps: an upper bound on the maximal number of steps. The default value
-        10**6 means that the search spends about 20 seconds before giving up. A
-        value of 10**7 is the largest value tested with 64 GB of memory.
-
-  Returns:
-      A tuple (weak, factors), where the value weak is True if the modulus
-      is (probably) weak, and a list of factors that were found.
-      The test can fail even if no factors were found. This happens when
-      the search finds a partial factorization with unusually low
-      Hamming weight. E.g., the following cases can be detected without
-      finding a factorization:
-         * the Hamming weight of the factors is close to the bound that
-           can be factored. E.g. products of two 1024-bit primes with
-           Hamming weight 96 often require 10**7 or more steps to factor.
-         * only the most significant bits of the factors have a small
-           Hamming weight. The key may still be weak because other methods
-           such as Coppersmith may be used to find the least significant bits.
-         * the primes are not of equal size. The search will still find
-           partial factorizations with low Hamming weight, but fail to factor n.
-         * the search spends a lot of time with false positives. The product
-           of two factors of very low Hamming weight often has other partial
-           factorizations with low Hamming weight.
-  """
-
-  def Heuristic(hamming_weight: int, rem_size: int) -> int:
-    """The heuristic used for the search.
-
-    The heuristc (in particular the factor 5) has been determined
-    experimentally. Using a factor 5 in this heuristic allows to factor
-    some 2048 bit products where each of the 1024-bit factors has a Hamming
-    weight 96. The factor 5 has the property that the heuristic of correct
-    guesses are expected to slowly decrease with more bits of the factors
-    guessed, while the heuristic of incorrect guesses are slowly increasing.
-
-    Args:
-      hamming_weight: the Hamming weight of the partial factors p0 and q0
-      rem_size: (n - (p0 << bit) * (q0 << bit)).bit_length()
-
-    Returns:
-      the heuristic. Smaller is better.
-    """
-    return rem_size + 5 * hamming_weight
-
-  # Bucket priority queue (Dial's algorithm) indexed by heuristic value v.
-  # Elements in buckets[v] are 5-tuples (hw, bit, p0, q0, rem0) where:
-  #   hw: is the sum of the Hamming weights of p0 and q0.
-  #   bit: is the number of missing bits in p0 and q0.
-  #   p0: a guess for the msbs of p, i.e., the value p >> bit.
-  #   q0: a guess for the msbs of q, i.e., the value q >> bit.
-  #   rem0: the remainder (n >> (2 * bit)) - p0 * q0.
-  n = int(n)
-
-  # There are two thresholds for the heurisitic.
-  # If no value of the heuristic smaller than threshold_cutoff is found then
-  # the search is stopped after cutoff steps. This value has been selected
-  # experimentally. A collection of about 28'000 real RSA keys has no value for
-  # minv that is smaller than n.bit_length(). Hence checking a correctly
-  # generated RSA key will very likely stop after cutoff steps.
-  # If a small value or the heuristic is found then search will continue until
-  # a factorization is found or maxsteps steps were made. If at this point
-  # the minimal value for the heuristic is smaller or equal to threshold_weak
-  # (and no factorzation was found) then the RSA key is considered to be
-  # potentially weak. Such keys may need to be analyzed further.
-  threshold_cutoff = n.bit_length()
-  threshold_weak = n.bit_length() - 12
-
-  psize = (n.bit_length() + 1) // 2
-  n_limbs = [(n >> (2 * b)) & 3 for b in range(psize)]
-  steps = 0
-  remainder = n - (1 << (2 * (psize - 1)))
-  minv = Heuristic(2, remainder.bit_length())
-  cur_v = minv
-  buckets: list[Optional[list[tuple[int, int, int, int, int]]]] = [None] * (
-      12 * psize + 25
-  )
-  buckets[cur_v] = [(2, psize - 1, 1, 1, remainder >> (2 * (psize - 1)))]
-  queued = 1
-
-  while steps < maxsteps and queued:
-    steps += 1
-    if steps == cutoff:
-      if minv >= threshold_cutoff:
-        break
-
-    bucket = buckets[cur_v]
-    while not bucket:
-      cur_v += 1
-      bucket = buckets[cur_v]
-    hw, bit, p, q, rem = bucket.pop()
-    queued -= 1
-
-    # Doing computations on the msbs only saves 40% CPU time.
-    while bit >= 1:
-      p <<= 1
-      q <<= 1
-      bit -= 1
-      rem = (rem << 2) | n_limbs[bit]
-      if rem < p:
-        continue
-      bound = p + q + 1
-      base_v = 2 * bit + 5 * hw + 5
-      # dp=0, dq=1: p0 = p, q0 = q + 1, p0 * q0 = p * q + p (always p <= q + 1)
-      rem0 = rem - p
-      if bit:
-        if rem0 <= bound:
-          v_new = rem0.bit_length() + base_v
-          target = buckets[v_new]
-          if target is None:
-            buckets[v_new] = [(hw + 1, bit, p, q + 1, rem0)]
-          else:
-            target.append((hw + 1, bit, p, q + 1, rem0))
-          queued += 1
-          if v_new < cur_v:
-            cur_v = v_new
-            if v_new < minv:
-              minv = v_new
-      elif rem0 == 0:
-        return True, [p, q + 1]
-
-      # dp=1, dq=0: p0 = p + 1, q0 = q, p0 * q0 = p * q + q (p0 <= q0 iff p < q)
-      rem0 = rem - q
-      if rem0 < 0:
-        continue
-      if bit:
-        if rem0 <= bound and p < q:
-          v_new = rem0.bit_length() + base_v
-          target = buckets[v_new]
-          if target is None:
-            buckets[v_new] = [(hw + 1, bit, p + 1, q, rem0)]
-          else:
-            target.append((hw + 1, bit, p + 1, q, rem0))
-          queued += 1
-          if v_new < cur_v:
-            cur_v = v_new
-            if v_new < minv:
-              minv = v_new
-      elif rem0 == 0 and p < q:
-        return True, [p + 1, q]
-
-      # dp=1, dq=1: p0 = p + 1, q0 = q + 1, p0 * q0 = p * q + p + q + 1
-      rem0 = rem0 - p - 1
-      if rem0 < 0:
-        continue
-      if bit:
-        if rem0 <= bound + 1:
-          v_new = rem0.bit_length() + base_v + 5
-          target = buckets[v_new]
-          if target is None:
-            buckets[v_new] = [(hw + 2, bit, p + 1, q + 1, rem0)]
-          else:
-            target.append((hw + 2, bit, p + 1, q + 1, rem0))
-          queued += 1
-          if v_new < cur_v:
-            cur_v = v_new
-            if v_new < minv:
-              minv = v_new
-      elif rem0 == 0:
-        return True, [p + 1, q + 1]
-      if rem0 > 0:
-        break
-  potentially_weak = minv <= threshold_weak
-  return potentially_weak, []
-
-
-def CheckHighHammingWeight(
-    n: int, cutoff: int = 2500, maxsteps: int = 10**6
-) -> tuple[bool, list[int]]:
-  """Tries to factor n assuming that the factors have a high Hamming weight.
-
-  This is the dual of CheckLowHammingWeight for RSA moduli whose prime factors
-  have very few 0-bits (e.g., primes generated from a stuck-at-1 hardware RNG
-  or uninitialized 0xFF-erased flash memory, as observed in "Factoring RSA keys
-  from certified smart cards: Coppersmith in the wild").
-
-  Writing p = 2**psize - u and q = 2**psize - v for odd psize-bit primes p <= q
-  maps each interior 0-bit of p and q one-to-one onto an interior 1-bit of u
-  and v without carries (since u = ((2**psize - 1) ^ p) | 1). Tracking ceiling
-  prefixes p0 = 2**(psize - bit) - (u >> bit) and q0 = 2**(psize - bit) -
-  (v >> bit) ensures that runs of 1-bits in p and q shrink the deficit
-  (p0 * q0 << (2 * bit)) - n just as runs of 0-bits shrink the remainder in
-  CheckLowHammingWeight.
+  Uses a C++ Dial search on the most significant bits of n (with an adaptive
+  W = 4.5 booster pass near the Shannon density limit on suspicious keys),
+  followed by univariate Coppersmith when >52% of the MSBs are recovered.
 
   Args:
       n: the modulus to test
       cutoff: the number of steps after which the search is abandoned if no
-        promising branch has been found.
+        promising branch has been found (~0.3 ms/key on normal keys).
+      maxsteps: an upper bound on the maximal number of steps.
+
+  Returns:
+      A tuple (weak, factors), where the value weak is True if the modulus
+      is (probably) weak, and a list of factors that were found.
+  """
+  return _RunMSBCheck(n, high_hw=False, cutoff=cutoff, maxsteps=maxsteps)
+
+
+def CheckHighHammingWeight(
+    n: int, cutoff: int = 25000, maxsteps: int = 5 * 10**6
+) -> tuple[bool, list[int]]:
+  """Tries to factor n assuming that the factors have a high Hamming weight.
+
+  This is the dual of CheckLowHammingWeight for RSA moduli whose prime factors
+  have very few 0-bits, backed by a C++ Dial search, a W = 4.5 booster pass on
+  suspicious keys, and univariate Coppersmith when >52% of MSBs are recovered.
+
+  Args:
+      n: the modulus to test
+      cutoff: the number of steps after which the search is abandoned if no
+        promising branch has been found (~0.3 ms/key on normal keys).
       maxsteps: an upper bound on the maximal number of steps.
 
   Returns:
       A tuple (weak, factors), where weak is True if the modulus is (probably)
       weak, and factors is a list of factors found (empty if only suspected).
   """
+  return _RunMSBCheck(n, high_hw=True, cutoff=cutoff, maxsteps=maxsteps)
 
-  def Heuristic(zero_weight: int, rem_size: int) -> int:
-    return rem_size + 5 * zero_weight
 
+def CheckLSBHammingWeight(
+    n: int, cutoff: int = 25000, maxsteps: int = 5 * 10**6
+) -> tuple[bool, list[int]]:
+  """Checks for RSA moduli whose prime factors have biased LSB Hamming weight.
+
+  Uses a C++ 2-adic Dial search on the least significant bits of n (with a
+  256-bit fast filter, 16-bit dense carry lookback, and W = 4.5 booster pass)
+  that simultaneously covers low-HW LSBs (x, y) and high-HW LSBs
+  (2^b - x, 2^b - y), combined with:
+    1. Direct factorization when full prime length is reached.
+    2. LSB-only univariate Coppersmith when extracted LSBs alone suffice.
+    3. Calibrated low-HW and high-HW C++ MSB searches paired with extracted LSBs
+       via univariate Coppersmith (covering same- and mixed-polarity biases).
+
+  Args:
+    n: The RSA modulus to test.
+    cutoff: Initial step budget on the 256-bit filter before abandoning normal
+      keys without promising LSB bias (~0.35 ms/key on normal keys).
+    maxsteps: Maximum step budget per search phase on suspicious keys.
+
+  Returns:
+    A tuple (weak, factors), where weak is True if n is factored or exhibits a
+    statistically suspicious LSB Hamming weight deficit, and factors is [p, q]
+    when factored or [] otherwise.
+  """
   n = int(n)
-  if n < 4:
+  if n < 4 or (n & 1) == 0:
     return False, []
 
   psize = (n.bit_length() + 1) // 2
-  # Standard RSA generators set the two most significant bits of p and q to
-  # 0b11, restricting 2**psize - p to (0, 2**(psize - 2)) and increasing the
-  # density near 2**(2 * psize) by 16x (4 bits) compared to 2**(2 * psize - 2).
-  # Shifting the thresholds down by 4 bits from 2 * psize preserves the same
-  # early-cutoff and false-positive margins as CheckLowHammingWeight.
-  threshold_cutoff = 2 * psize - 4
-  threshold_weak = 2 * psize - 16
-
-  neg_n = (1 << (2 * psize)) - n
-  neg_n_limbs = [(neg_n >> (2 * b)) & 3 for b in range(psize)]
-  steps = 0
-  minv = Heuristic(2, neg_n.bit_length())
-  cur_v = minv
-  buckets: list[Optional[list[tuple[int, int, int, int, int]]]] = [None] * (
-      12 * psize + 25
+  n_be = util.Int2Bytes(n)
+  weak, facs_be, min_h, _, raw_lsb_cands = rsa_hw.SearchLsbHammingWeight(
+      n_be,
+      cutoff_steps=cutoff,
+      max_steps=maxsteps,
+      rem_scale=1,
+      weight_scale=5,
+      carry_window=16,
   )
-  buckets[cur_v] = [(2, psize - 1, 2, 2, neg_n >> (2 * (psize - 1)))]
-  queued = 1
+  if facs_be:
+    return True, sorted(util.Bytes2Int(b) for b in facs_be)
 
-  while steps < maxsteps and queued:
-    steps += 1
-    if steps == cutoff:
-      if minv >= threshold_cutoff:
+  lsb_cands = [
+      (int(m_lsb), util.Bytes2Int(xb), util.Bytes2Int(yb))
+      for m_lsb, xb, yb in raw_lsb_cands
+  ]
+  if not lsb_cands:
+    return weak, []
+
+  lsb_only_facs = _TryLSBOnlyCoppersmith(n, psize, lsb_cands)
+  if lsb_only_facs:
+    return True, lsb_only_facs
+
+  if min_h <= 2 * psize - 28 and maxsteps >= 100_000:
+    _, b_facs, _, _, b_raw_cands = rsa_hw.SearchLsbHammingWeight(
+        n_be,
+        cutoff_steps=0,
+        max_steps=min(maxsteps, 2_000_000),
+        rem_scale=2,
+        weight_scale=9,
+        carry_window=16,
+    )
+    if b_facs:
+      return True, sorted(util.Bytes2Int(b) for b in b_facs)
+    boost_lsb = [
+        (int(m_lsb), util.Bytes2Int(xb), util.Bytes2Int(yb))
+        for m_lsb, xb, yb in b_raw_cands
+    ]
+    max_prev = lsb_cands[0][0]
+    deeper = [c for c in boost_lsb if c[0] > max_prev]
+    if deeper:
+      lsb_boost_facs = _TryLSBOnlyCoppersmith(n, psize, deeper)
+      if lsb_boost_facs:
+        return True, lsb_boost_facs
+      seen_lsb = set(lsb_cands)
+      for c in deeper:
+        if c not in seen_lsb:
+          lsb_cands.append(c)
+          seen_lsb.add(c)
+      lsb_cands.sort(key=lambda t: t[0], reverse=True)
+      lsb_cands = lsb_cands[:4]
+
+  msb_passes = (
+      (cutoff, min(maxsteps, 2_000_000), 1, 5),
+      (0, min(maxsteps, 1_500_000), 2, 9),
+  )
+  for high_msb in (False, True):
+    msb_weak = False
+    seen_msb: set[tuple[int, int]] = set()
+    for cut, steps, r_scale, w_scale in msb_passes:
+      if r_scale == 2 and not (msb_weak and maxsteps >= 100_000):
         break
+      p_weak, m_facs, _, msb_cands = rsa_hw.SearchMsbHammingWeight(
+          n_be,
+          high_hamming_weight=high_msb,
+          cutoff_steps=cut,
+          max_steps=steps,
+          rem_scale=r_scale,
+          weight_scale=w_scale,
+      )
+      if r_scale == 1:
+        msb_weak = p_weak
+      if m_facs:
+        return True, sorted(util.Bytes2Int(b) for b in m_facs)
+      for bit_rem, _, p0_be, _ in msb_cands:
+        p0_val = util.Bytes2Int(p0_be)
+        if (bit_rem, p0_val) in seen_msb:
+          continue
+        seen_msb.add((bit_rem, p0_val))
+        paired = _TryPairMSBLSBCoppersmith(
+            n, psize, bit_rem, p0_val, high_msb, lsb_cands
+        )
+        if paired:
+          return True, paired
 
-    bucket = buckets[cur_v]
-    while not bucket:
-      cur_v += 1
-      bucket = buckets[cur_v]
-    zw, bit, p, q, rem = bucket.pop()
-    queued -= 1
-
-    while bit >= 1:
-      p <<= 1
-      q <<= 1
-      bit -= 1
-      rem = (rem << 2) | neg_n_limbs[bit]
-      if rem < p:
-        if not bit and rem == 0:
-          return True, [p, q]
-        continue
-      bound = p + q - 3
-      base_v = 2 * bit + 5 * zw + 5
-      # du=0, dv=1: p0 = p, q0 = q - 1, p0 * q0 = p * q - p (p0 <= q0 iff p < q)
-      rem0 = rem - p
-      if bit:
-        if rem0 <= bound and p < q:
-          v_new = rem0.bit_length() + base_v
-          target = buckets[v_new]
-          if target is None:
-            buckets[v_new] = [(zw + 1, bit, p, q - 1, rem0)]
-          else:
-            target.append((zw + 1, bit, p, q - 1, rem0))
-          queued += 1
-          if v_new < cur_v:
-            cur_v = v_new
-            if v_new < minv:
-              minv = v_new
-      elif rem0 == 0 and p < q:
-        return True, [p, q - 1]
-
-      # du=1, dv=0: p0 = p - 1, q0 = q, p0 * q0 = p * q - q (always p - 1 < q)
-      rem0 = rem - q
-      if rem0 < 0:
-        continue
-      if bit:
-        if rem0 <= bound:
-          v_new = rem0.bit_length() + base_v
-          target = buckets[v_new]
-          if target is None:
-            buckets[v_new] = [(zw + 1, bit, p - 1, q, rem0)]
-          else:
-            target.append((zw + 1, bit, p - 1, q, rem0))
-          queued += 1
-          if v_new < cur_v:
-            cur_v = v_new
-            if v_new < minv:
-              minv = v_new
-      elif rem0 == 0:
-        return True, [p - 1, q]
-
-      # du=1, dv=1: p0 = p - 1, q0 = q - 1, p0 * q0 = p * q - p - q + 1
-      rem0 = rem0 - p + 1
-      if rem0 < 0:
-        continue
-      if bit:
-        if rem0 <= bound - 1:
-          v_new = rem0.bit_length() + base_v + 5
-          target = buckets[v_new]
-          if target is None:
-            buckets[v_new] = [(zw + 2, bit, p - 1, q - 1, rem0)]
-          else:
-            target.append((zw + 2, bit, p - 1, q - 1, rem0))
-          queued += 1
-          if v_new < cur_v:
-            cur_v = v_new
-            if v_new < minv:
-              minv = v_new
-      elif rem0 == 0:
-        return True, [p - 1, q - 1]
-      # Here rem0 >= 0 means rem >= p + q - 1 > p + q - 2, so (du=0, dv=0) is
-      # out of bounds and the spine terminates.
-      break
-  potentially_weak = minv <= threshold_weak
-  return potentially_weak, []
+  return weak, []
